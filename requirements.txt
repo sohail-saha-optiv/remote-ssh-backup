@@ -1,0 +1,21 @@
+# Fully pinned runtime dependency set for an isolated virtualenv.
+# Python 3.12+ is required; this set was installed and tested with Python 3.14.
+# tarfile and zipfile are Python standard-library modules and need no packages.
+bcrypt==5.1.0
+brotli==1.2.1
+cffi==2.1.1
+cryptography==51.0.0
+inflate64==1.0.4
+invoke==3.0.3
+multivolumefile==0.2.3
+paramiko==4.0.0
+pip==25.1.1
+psutil==7.2.2
+py7zr==0.22.0
+pybcj==1.0.8
+pycparser==3.12
+pycryptodomex==3.24.2
+PyNaCl==1.6.2
+pyppmd==1.1.1
+pyzstd==0.20.1
+texttable==1.7.4
