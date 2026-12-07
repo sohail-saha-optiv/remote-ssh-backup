@@ -253,7 +253,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Back up a remote directory over native Python SSH/SFTP. Select the "
-            "best installed remote archiver, download, validate, and extract it."
+            "best installed remote archiver, download it, run best-effort integrity "
+            "checks, and overlay its contents onto the destination."
         ),
         epilog=(
             "Remote format preference: 7z, tar.xz, ZIP, tar.bz2, tar.gz, tar.\n"
@@ -485,17 +486,58 @@ def ensure_local_directory(root: Path, relative_path: PurePosixPath) -> Path:
             continue
         current = current / part
         if current.is_symlink():
-            current.unlink()
+            raise BackupError(f"Refusing to traverse existing extraction symlink: {current}")
         if current.exists() and not current.is_dir():
             raise BackupError(f"Cannot replace non-directory extraction path: {current}")
         current.mkdir(exist_ok=True)
+        if not os.access(current, os.W_OK | os.X_OK):
+            current.chmod(current.stat().st_mode | stat.S_IWUSR | stat.S_IXUSR)
     return current
 
 
-def remove_file_target(path: Path) -> None:
-    if path.is_dir() and not path.is_symlink():
+def prepare_overwrite_target(path: Path) -> int | None:
+    """Allow regular-file replacement without deleting any target-dir entry."""
+    if path.is_symlink():
+        raise BackupError(f"Refusing to overwrite through existing symlink: {path}")
+    if path.is_dir():
         raise BackupError(f"Refusing to replace a directory with a file: {path}")
-    path.unlink(missing_ok=True)
+    if path.exists() and not path.is_file():
+        raise BackupError(f"Refusing to overwrite special file: {path}")
+
+    previous_mode = None
+    if path.exists():
+        previous_mode = stat.S_IMODE(path.stat().st_mode)
+        if not os.access(path, os.W_OK):
+            path.chmod(previous_mode | stat.S_IWUSR)
+    return previous_mode
+
+
+def prepare_new_link(path: Path) -> None:
+    if path.is_symlink() or path.exists():
+        raise BackupError(
+            f"Refusing to replace existing path with a link without deleting it: {path}"
+        )
+
+
+def warn_integrity_check(kind: str, detail: object) -> None:
+    print(
+        f"WARNING: {kind} integrity validation failed: {detail}. "
+        "Continuing with extraction anyway.",
+        file=sys.stderr,
+    )
+
+
+def record_extraction_error(errors: list[str], name: str, exc: Exception) -> None:
+    errors.append(name)
+    print(f"WARNING: Could not extract {name!r}: {exc}", file=sys.stderr)
+
+
+def finish_extraction(kind: str, errors: list[str]) -> None:
+    if errors:
+        raise BackupError(
+            f"{kind} extraction finished with {len(errors)} failed member(s). "
+            "All other members were attempted; see warnings above."
+        )
 
 
 def extract_zip(archive_path: Path, destination: Path) -> None:
@@ -519,40 +561,57 @@ def extract_zip(archive_path: Path, destination: Path) -> None:
                             f"Archive contains entries below a symlink: {str(parent)!r}"
                         )
 
-            bad_member = archive.testzip()
-            if bad_member is not None:
-                raise BackupError(f"ZIP integrity check failed for member: {bad_member}")
+            try:
+                bad_member = archive.testzip()
+                if bad_member is not None:
+                    warn_integrity_check("ZIP", f"CRC mismatch in {bad_member!r}")
+            except Exception as exc:
+                warn_integrity_check("ZIP", exc)
 
             directory_modes: list[tuple[Path, int]] = []
+            errors: list[str] = []
             for member in members:
-                relative_path = paths[member.filename]
-                if not relative_path.parts:
-                    continue
-                unix_mode = member.external_attr >> 16
-                target = destination.joinpath(*relative_path.parts)
+                try:
+                    relative_path = paths[member.filename]
+                    if not relative_path.parts:
+                        continue
+                    unix_mode = member.external_attr >> 16
+                    target = destination.joinpath(*relative_path.parts)
 
-                if member.is_dir() or stat.S_ISDIR(unix_mode):
-                    ensure_local_directory(destination, relative_path)
-                    directory_modes.append((target, unix_mode & 0o777))
-                    continue
+                    if member.is_dir() or stat.S_ISDIR(unix_mode):
+                        ensure_local_directory(destination, relative_path)
+                        directory_modes.append((target, unix_mode & 0o777))
+                        continue
 
-                ensure_local_directory(destination, relative_path.parent)
-                remove_file_target(target)
+                    ensure_local_directory(destination, relative_path.parent)
+                    if stat.S_ISLNK(unix_mode):
+                        prepare_new_link(target)
+                        link_target = os.fsdecode(archive.read(member))
+                        os.symlink(link_target, target)
+                        continue
 
-                if stat.S_ISLNK(unix_mode):
-                    link_target = os.fsdecode(archive.read(member))
-                    os.symlink(link_target, target)
-                else:
-                    if unix_mode and not stat.S_ISREG(unix_mode):
-                        raise BackupError(f"Unsupported special file in ZIP: {member.filename!r}")
+                    file_type = stat.S_IFMT(unix_mode)
+                    if file_type and not stat.S_ISREG(file_type):
+                        raise BackupError(
+                            f"Unsupported special file in ZIP: {member.filename!r}"
+                        )
+                    previous_mode = prepare_overwrite_target(target)
                     with archive.open(member) as source, target.open("wb") as output:
                         shutil.copyfileobj(source, output)
                     if unix_mode:
                         target.chmod(unix_mode & 0o777)
+                    elif previous_mode is not None:
+                        target.chmod(previous_mode)
+                except Exception as exc:
+                    record_extraction_error(errors, member.filename, exc)
 
             for directory, mode in reversed(directory_modes):
                 if mode:
-                    directory.chmod(mode)
+                    try:
+                        directory.chmod(mode)
+                    except Exception as exc:
+                        record_extraction_error(errors, str(directory), exc)
+            finish_extraction("ZIP", errors)
     except BackupError:
         raise
     except Exception as exc:
@@ -562,9 +621,30 @@ def extract_zip(archive_path: Path, destination: Path) -> None:
 def extract_tar(archive_path: Path, destination: Path) -> None:
     try:
         with tarfile.open(archive_path, mode="r:*") as archive:
-            for member in archive.getmembers():
+            members = archive.getmembers()
+            for member in members:
                 validate_member_name(member.name)
-            archive.extractall(destination, filter="data")
+
+            errors: list[str] = []
+            for member in members:
+                try:
+                    relative_path = validate_member_name(member.name)
+                    target = destination.joinpath(*relative_path.parts)
+                    ensure_local_directory(destination, relative_path.parent)
+
+                    if member.islnk() or member.issym():
+                        prepare_new_link(target)
+                    elif member.isreg():
+                        prepare_overwrite_target(target)
+                    elif target.is_symlink():
+                        raise BackupError(
+                            f"Refusing to replace existing extraction symlink: {target}"
+                        )
+
+                    archive.extract(member, destination, filter="data")
+                except Exception as exc:
+                    record_extraction_error(errors, member.name, exc)
+            finish_extraction("TAR", errors)
     except BackupError:
         raise
     except Exception as exc:
@@ -576,12 +656,74 @@ def extract_7z(archive_path: Path, destination: Path) -> None:
         raise BackupError("py7zr is required to extract 7z archives.")
     try:
         with py7zr.SevenZipFile(archive_path, mode="r") as archive:
-            for name in archive.getnames():
-                validate_member_name(name)
-            test_result = archive.test()
-            if test_result is False:
-                raise BackupError("7z integrity check failed.")
-            archive.extractall(path=destination)
+            members = list(archive.files)
+            for member in members:
+                validate_member_name(member.filename)
+
+            try:
+                if archive.test() is False:
+                    warn_integrity_check("7z", "archive self-test returned false")
+            except Exception as exc:
+                warn_integrity_check("7z", exc)
+
+            directory_modes: list[tuple[Path, int]] = []
+            errors: list[str] = []
+            with tempfile.TemporaryDirectory(prefix="remote-backup-7z-") as staging_name:
+                staging = Path(staging_name)
+                try:
+                    archive.extractall(path=staging)
+                except Exception as exc:
+                    record_extraction_error(errors, "<7z archive>", exc)
+
+                # Overlay the staged data without replacing the destination tree.
+                for member in members:
+                    try:
+                        relative_path = validate_member_name(member.filename)
+                        if not relative_path.parts:
+                            continue
+                        staged_target = staging.joinpath(*relative_path.parts)
+                        target = destination.joinpath(*relative_path.parts)
+
+                        if member.is_directory:
+                            ensure_local_directory(destination, relative_path)
+                            if member.posix_mode is not None:
+                                directory_modes.append((target, member.posix_mode))
+                            continue
+
+                        ensure_local_directory(destination, relative_path.parent)
+                        if member.is_symlink or member.is_junction:
+                            if not staged_target.is_symlink():
+                                raise BackupError(
+                                    f"7z link was not extracted: {member.filename!r}"
+                                )
+                            prepare_new_link(target)
+                            os.symlink(os.readlink(staged_target), target)
+                            continue
+
+                        if member.st_fmt and not stat.S_ISREG(member.st_fmt):
+                            raise BackupError(
+                                f"Unsupported special file in 7z: {member.filename!r}"
+                            )
+                        if not staged_target.is_file():
+                            raise BackupError(
+                                f"7z member data was unavailable: {member.filename!r}"
+                            )
+                        previous_mode = prepare_overwrite_target(target)
+                        with staged_target.open("rb") as source, target.open("wb") as output:
+                            shutil.copyfileobj(source, output)
+                        if member.posix_mode is not None:
+                            target.chmod(member.posix_mode)
+                        elif previous_mode is not None:
+                            target.chmod(previous_mode)
+                    except Exception as exc:
+                        record_extraction_error(errors, member.filename, exc)
+
+            for directory, mode in reversed(directory_modes):
+                try:
+                    directory.chmod(mode)
+                except Exception as exc:
+                    record_extraction_error(errors, str(directory), exc)
+            finish_extraction("7z", errors)
     except BackupError:
         raise
     except Exception as exc:
@@ -642,8 +784,8 @@ def run_backup(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Pat
             f"({local_archive.stat().st_size} bytes)"
         )
 
-        print(f"Validating local archive: {local_archive}")
-        print(f"Extraction destination: {backup_directory}")
+        print(f"Validating local archive (integrity checks are best-effort): {local_archive}")
+        print(f"Extraction destination (overlay, without deleting existing files): {backup_directory}")
         extract_archive(local_archive, archive_format, backup_directory)
         print(f"Extraction completed: {backup_directory}")
         return backup_directory
